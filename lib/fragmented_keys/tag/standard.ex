@@ -26,7 +26,7 @@ defmodule FragmentedKeys.Tag.Standard do
     * `:handler` — cache handler override (default: global default)
     * `:prefix` — tag name prefix (default: global prefix)
   """
-  def new(tag, instance, opts \\ []) do
+  def new(tag, instance \\ "", opts \\ []) do
     %__MODULE__{
       tag: tag,
       instance: to_string(instance),

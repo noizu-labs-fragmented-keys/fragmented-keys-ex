@@ -125,6 +125,22 @@ defmodule FragmentedKeysTest do
       assert k1 == k2
     end
 
+    # Contract: get_key_str/1 always reflects current cache state. Rendering a
+    # key, then having a *different* tag object invalidate the same identity,
+    # must produce a new string on the next render of the SAME key object.
+    # (Guards against memoizing fetched versions onto the key's tags.)
+    test "re-render reflects external invalidation", _ctx do
+      tag = Standard.new("User", "42")
+      key = Key.new("Profile", [tag])
+      k1 = Key.get_key_str(key)
+
+      # Independent object bumps the version in the shared cache.
+      Tag.increment(Standard.new("User", "42"))
+
+      k2 = Key.get_key_str(key)
+      assert k1 != k2
+    end
+
     test "key changes after increment", _ctx do
       tag = Standard.new("User", "42")
       key1 = Key.new("Profile", [tag])
