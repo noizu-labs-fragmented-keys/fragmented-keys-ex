@@ -7,22 +7,35 @@ defmodule FragmentedKeys.Key do
   change produces a completely different key.
   """
 
-  alias FragmentedKeys.{CacheHandler, Tag}
+  alias FragmentedKeys.{CacheHandler, Configuration, FK2, Tag}
 
-  defstruct [:key, :group_id, tags: []]
+  defstruct [:key, :group_id, :profile, :epoch_prefix, tags: []]
 
   @type t :: %__MODULE__{
           key: String.t(),
           group_id: String.t(),
+          profile: :fk1 | :fk2 | nil,
+          epoch_prefix: String.t() | nil,
           tags: [struct()]
         }
 
-  @doc "Create a new composite key from a name and list of tags."
+  @doc """
+  Create a new composite key from a name and list of tags.
+
+  ## Options
+
+    * `:group_id` — group id (default `""`)
+    * `:profile` — `:fk1` or `:fk2` (default: `Configuration.get_profile/0`)
+    * `:epoch_prefix` — FK/2 only: prefix of the implicit epoch tag (a key ring's
+      default prefix); `nil` means the process prefix, read at resolution time
+  """
   def new(key, tags \\ [], opts \\ []) do
     %__MODULE__{
       key: key,
       tags: tags,
-      group_id: opts[:group_id] || ""
+      group_id: opts[:group_id] || "",
+      profile: opts[:profile] || Configuration.get_profile(),
+      epoch_prefix: opts[:epoch_prefix]
     }
   end
 
@@ -38,7 +51,14 @@ defmodule FragmentedKeys.Key do
   hex digest suitable for use as a cache key. Pass `false` to
   get the raw string for debugging.
   """
-  def get_key_str(%__MODULE__{} = key, hash \\ true) do
+  def get_key_str(key, hash \\ true)
+
+  def get_key_str(%__MODULE__{profile: :fk2} = key, hash) do
+    raw = FK2.composite(key.key, key.group_id, resolve_tags(key))
+    if hash, do: FK2.digest(raw), else: raw
+  end
+
+  def get_key_str(%__MODULE__{} = key, hash) do
     tags = gather_group_versions(key.tags)
 
     tag_parts =
@@ -54,6 +74,21 @@ defmodule FragmentedKeys.Key do
       raw
     end
   end
+
+  @doc """
+  FK/2: the resolved tags of the key in canonical order (including the implicit
+  epoch tag), each `%{kind, name, instance, prefix, version}`. Raises
+  `FragmentedKeys.Error` on failure.
+  """
+  def resolve_tags(%__MODULE__{profile: :fk2} = key) do
+    FK2.resolve(key.tags, key.epoch_prefix)
+  end
+
+  @doc "FK/2: vtags of the key, `name:instance@vVERSION`, in canonical order (spec 10.1)."
+  def vtags(%__MODULE__{} = key), do: key |> resolve_tags() |> FK2.vtags() |> elem(0)
+
+  @doc "FK/2: surrogate keys of the key, `name:instance`, in canonical order (spec 10.2)."
+  def surrogate_keys(%__MODULE__{} = key), do: key |> resolve_tags() |> FK2.vtags() |> elem(1)
 
   # -- bulk version fetching -------------------------------------------------
 
