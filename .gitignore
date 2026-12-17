@@ -24,3 +24,7 @@ erl_crash.dump
 # Ignore package tarball (built via "mix hex.build").
 fragmented_keys-*.tar
 
+
+# Conformance shim escript (mix escript.build)
+/bin/
+.claude/worktrees/

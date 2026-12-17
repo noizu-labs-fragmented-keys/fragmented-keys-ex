@@ -6,12 +6,13 @@ defmodule FragmentedKeys.KeyRing do
   `Key` objects with `get_key_obj/3` or via `key_obj/3`.
   """
 
-  alias FragmentedKeys.{CacheHandler, Key}
+  alias FragmentedKeys.{CacheHandler, Configuration, Error, Key}
   alias FragmentedKeys.Tag.{Standard, Constant}
 
   defstruct [
     :default_handler_name,
     :default_prefix,
+    :profile,
     global_options: %{},
     global_tag_options: %{},
     cache_handlers: %{},
@@ -30,17 +31,28 @@ defmodule FragmentedKeys.KeyRing do
     * `:default_prefix` — prefix for tag names (default: `"DefaultPrefix"`)
     * `:global_options` — options merged into every tag (default: `%{}`)
     * `:global_tag_options` — per-tag-name option overrides (default: `%{}`)
+    * `:profile` — `:fk1` or `:fk2` (default: `Configuration.get_profile/0`)
+
+  Under FK/2 there is no built-in memory handler or prefix: an unset
+  `:default_cache_handler` falls back to the process default handler and an unset
+  `:default_prefix` to the process prefix (spec 11.4).
   """
   def new(opts \\ []) do
-    default_handler_name = Keyword.get(opts, :default_cache_handler, "memory")
-    default_prefix = Keyword.get(opts, :default_prefix, "DefaultPrefix")
+    profile = opts[:profile] || Configuration.get_profile()
+    fk2? = profile == :fk2
+
+    default_handler_name =
+      Keyword.get(opts, :default_cache_handler, if(fk2?, do: nil, else: "memory"))
+
+    default_prefix = Keyword.get(opts, :default_prefix, if(fk2?, do: nil, else: "DefaultPrefix"))
 
     cache_handlers =
-      Keyword.get(opts, :cache_handlers, %{
-        "memory" => CacheHandler.Memory.new()
-      })
+      Keyword.get_lazy(opts, :cache_handlers, fn ->
+        if fk2?, do: %{}, else: %{"memory" => CacheHandler.Memory.new()}
+      end)
 
     %__MODULE__{
+      profile: profile,
       global_options: Keyword.get(opts, :global_options, %{}),
       global_tag_options: Keyword.get(opts, :global_tag_options, %{}),
       default_handler_name: default_handler_name,
@@ -52,14 +64,22 @@ defmodule FragmentedKeys.KeyRing do
 
   # -- handler resolution ----------------------------------------------------
 
+  defp resolve_handler(%__MODULE__{profile: :fk2, default_handler_name: nil}, nil), do: nil
+
   defp resolve_handler(%__MODULE__{} = ring, nil) do
     resolve_handler(ring, ring.default_handler_name)
   end
 
-  defp resolve_handler(%__MODULE__{cache_handlers: handlers}, name) do
+  defp resolve_handler(%__MODULE__{cache_handlers: handlers} = ring, name) do
     case Map.get(handlers, name) do
-      nil -> raise ArgumentError, "Unknown cache handler: #{inspect(name)}"
-      handler -> handler
+      nil when ring.profile == :fk2 ->
+        Error.raise!(:unknown_ref, "unknown cache handler: #{inspect(name)}")
+
+      nil ->
+        raise ArgumentError, "Unknown cache handler: #{inspect(name)}"
+
+      handler ->
+        handler
     end
   end
 
@@ -98,16 +118,18 @@ defmodule FragmentedKeys.KeyRing do
     case tag_type do
       "constant" ->
         Constant.new(tag_name, instance,
-          version: version || 1.0,
+          version: if(ring.profile == :fk2, do: version, else: version || 1.0),
           handler: handler,
-          prefix: prefix
+          prefix: prefix,
+          profile: ring.profile
         )
 
       _ ->
         Standard.new(tag_name, instance,
           version: version,
           handler: handler,
-          prefix: prefix
+          prefix: prefix,
+          profile: ring.profile
         )
     end
   end
@@ -122,17 +144,68 @@ defmodule FragmentedKeys.KeyRing do
   (`"cache_handler"`, `"type"`, `"version"`, `"prefix"`).
   """
   def define_key(%__MODULE__{} = ring, key, params, globals \\ %{}) do
-    %{ring | key_definitions: Map.put(ring.key_definitions, key, %{params: params, globals: globals})}
+    if ring.profile == :fk2, do: validate_params!(params)
+
+    %{
+      ring
+      | key_definitions: Map.put(ring.key_definitions, key, %{params: params, globals: globals})
+    }
   end
 
-  @doc "Return a `Key` populated from a defined template."
-  def get_key_obj(%__MODULE__{} = ring, key, tag_values) do
-    defn = Map.get(ring.key_definitions, key)
+  # FK/2 (spec 11.2): tag names must be unique within a ring template.
+  defp validate_params!(params) do
+    names = Enum.map(params, &param_name/1)
 
-    unless defn do
-      raise ArgumentError, "Key #{inspect(key)} is not defined"
+    Enum.each(names, fn n ->
+      if not is_binary(n) or n == "" do
+        Error.raise!(:invalid_input, "tag spec needs a non-empty name")
+      end
+    end)
+
+    if length(Enum.uniq(names)) != length(names) do
+      Error.raise!(:invalid_input, "duplicate tag names in key ring definition")
     end
 
+    :ok
+  end
+
+  defp param_name(%{"tag" => name}), do: name
+  defp param_name(name), do: name
+
+  @doc """
+  Return a `Key` populated from a defined template.
+
+  `tag_values` is a positional list, or a map `%{tag name => instance}`. A spec's
+  fixed `"instance"` wins; under FK/2 a constant with no instance gets `""` and a
+  standard tag with none raises `FragmentedKeys.Error` (`:bad_request`, spec 11.5).
+
+  Options: `:group_id`.
+  """
+  def get_key_obj(ring, key, tag_values, opts \\ [])
+
+  def get_key_obj(%__MODULE__{} = ring, key, tag_values, opts) when is_map(tag_values) do
+    defn = fetch_definition!(ring, key)
+
+    tags =
+      Enum.map(defn.params, fn param ->
+        {name, extra} = split_param(param, defn.globals)
+
+        instance =
+          Map.get(extra, "instance") || Map.get(tag_values, name) ||
+            if(extra["type"] == "constant", do: "", else: nil)
+
+        if is_nil(instance) do
+          Error.raise!(:bad_request, "no instance for standard tag #{inspect(name)}")
+        end
+
+        tag(ring, name, instance, extra)
+      end)
+
+    build_key(ring, key, tags, opts)
+  end
+
+  def get_key_obj(%__MODULE__{} = ring, key, tag_values, opts) do
+    defn = fetch_definition!(ring, key)
     params = defn.params
 
     if length(tag_values) != length(params) do
@@ -143,21 +216,32 @@ defmodule FragmentedKeys.KeyRing do
     tags =
       Enum.zip(params, tag_values)
       |> Enum.map(fn {param, value} ->
-        case param do
-          name when is_binary(name) ->
-            tag(ring, name, value, defn.globals)
-
-          %{"tag" => tag_name} = param_map ->
-            extra =
-              param_map
-              |> Map.delete("tag")
-              |> Map.merge(defn.globals)
-
-            tag(ring, tag_name, value, extra)
-        end
+        {name, extra} = split_param(param, defn.globals)
+        tag(ring, name, Map.get(extra, "instance") || value, extra)
       end)
 
-    Key.new(key, tags)
+    build_key(ring, key, tags, opts)
+  end
+
+  defp fetch_definition!(ring, key) do
+    case Map.get(ring.key_definitions, key) do
+      nil -> raise ArgumentError, "Key #{inspect(key)} is not defined"
+      defn -> defn
+    end
+  end
+
+  defp split_param(name, globals) when is_binary(name), do: {name, globals}
+
+  defp split_param(%{"tag" => name} = param_map, globals) do
+    {name, param_map |> Map.delete("tag") |> Map.merge(globals)}
+  end
+
+  defp build_key(ring, key, tags, opts) do
+    Key.new(key, tags,
+      group_id: opts[:group_id],
+      profile: ring.profile,
+      epoch_prefix: ring.default_prefix
+    )
   end
 
   @doc """

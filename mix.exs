@@ -1,7 +1,7 @@
 defmodule FragmentedKeys.MixProject do
   use Mix.Project
 
-  @version "0.1.1"
+  @version "0.2.0"
   @source_url "https://github.com/noizu-labs/fragmented-keys-ex"
 
   def project do
@@ -14,6 +14,7 @@ defmodule FragmentedKeys.MixProject do
       description: "Fragmented Key Management and Invalidation Library",
       package: package(),
       docs: docs(),
+      escript: [main_module: FragmentedKeys.Shim, name: "fk-shim", path: "bin/fk-shim", app: nil],
       source_url: @source_url,
       homepage_url: @source_url
     ]

@@ -180,6 +180,7 @@ defmodule FragmentedKeysRedisTest do
 
     test "key with mixed handlers same without increment", %{handler: redis_handler} do
       mem = Memory.new()
+
       key1 =
         Key.new("Mixed", [
           Standard.new("User", "1", handler: redis_handler),
